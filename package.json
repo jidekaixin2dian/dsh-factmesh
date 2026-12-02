@@ -1,6 +1,6 @@
 {
   "name": "@jidekaixin2dian/dsh-factmesh",
-  "version": "0.1.0",
+  "version": "0.1.1-alpha.2",
   "description": "Reconcile numbers in PowerPoint reports with Excel evidence and reuse confirmed links next month.",
   "type": "module",
   "main": "lib/index.js",

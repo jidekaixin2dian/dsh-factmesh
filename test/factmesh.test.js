@@ -6,7 +6,116 @@ import { compareNumbers, numberTokens } from '../src/number.js'
 import { openSlides } from '../src/slides.js'
 import { openWorkbook } from '../src/workbook.js'
 import { candidateIndex, candidatesFor, createProjectStore, makeLink, reviewRun } from '../src/reconcile.js'
-import { readSource } from '../src/workspace.js'
+import { readSource, unchanged, watchSources } from '../src/workspace.js'
+import { archiveVersion } from '../scripts/archive-route.mjs'
+
+test('the update registry serves prerelease tarballs as well as stable ones', () => {
+  const versions = ['0.0.9', '0.1.0', '0.1.1-alpha.1', '1.0.0-beta.10+build.5']
+  for (const version of versions) {
+    assert.equal(archiveVersion('/tarballs/' + version + '.tgz'), version)
+  }
+  assert.equal(archiveVersion('/@scope/pkg/latest'), undefined)
+  assert.equal(archiveVersion('/tarballs/not-a-tarball.zip'), undefined)
+  assert.equal(archiveVersion('/tarballs/'), undefined)
+})
+
+test('native workspace change frames verify the file without degrading a healthy watch', async () => {
+  const signal = new AbortController().signal
+  const file = { path: 'report.xlsx', absolutePath: '/workspace/report.xlsx', version: 'v1', bytes: 3 }
+  let checks = 0
+  const remote = {
+    async *changes() {
+      yield { kind: 'ready' }
+      yield { kind: 'change', change: { absolutePath: file.absolutePath, version: 'v2' } }
+    },
+    async stat() {
+      return { ok: true, value: { ...file, version: ++checks === 1 ? 'v1' : 'v2' } }
+    },
+  }
+  const stale = []
+  await watchSources(remote, 'session', { file }, signal,
+    (path, reason) => stale.push({ path, reason }), '/workspace',
+    () => assert.fail('The live watch was healthy'))
+  assert.equal(checks, 2)
+  assert.deepEqual(stale, [{ path: file.path, reason: 'stale' }])
+})
+
+test('closed change feeds verify the workspace file before reporting degraded coverage', async () => {
+  const signal = new AbortController().signal
+  const original = { path: 'report.xlsx', absolutePath: '/workspace/report.xlsx', version: 'v1', bytes: 3 }
+  const code = 'workspace-file/watch-unsupported'
+  const feeds = [
+    { async *changes() { yield { ok: false, error: { code } } }, code },
+    { async *changes() { throw Object.assign(new Error('Watch failed'), { code }) }, code },
+    { async *changes() {}, code: '' },
+  ]
+  for (const { changes, code } of feeds) {
+    let info = original, checks = 0
+    const remote = { changes, async stat() { checks++; return { ok: true, value: info } } }
+    const stale = []
+    const degraded = []
+    const check = () => watchSources(remote, 'session', { file: original }, signal,
+      (path, reason) => stale.push({ path, reason }), '/workspace',
+      (path, code) => degraded.push({ path, code }))
+    await check()
+    assert.equal(checks, 1)
+    assert.deepEqual(stale, [])
+    assert.deepEqual(degraded, [{ path: original.path, code }])
+
+    degraded.length = 0
+    info = { ...original, version: 'v2' }
+    await check()
+    assert.deepEqual(stale, [{ path: original.path, reason: 'stale' }])
+    assert.deepEqual(degraded, [])
+  }
+})
+
+test('cancelling a fallback file check suppresses both watch notices', async () => {
+  const controller = new AbortController()
+  const file = { path: 'report.xlsx', absolutePath: '/workspace/report.xlsx', version: 'v1', bytes: 3 }
+  const remote = {
+    async *changes() { yield { ok: false, error: { code: 'workspace-file/watch-unsupported' } } },
+    async stat() {
+      controller.abort()
+      return { ok: true, value: file }
+    },
+  }
+  const report = () => assert.fail('The watch was cancelled')
+  await watchSources(remote, 'session', { file }, controller.signal, report, '/workspace', report)
+  assert.ok(controller.signal.aborted)
+})
+
+test('unchanged rejects a file whose projected working directory no longer matches', async () => {
+  const signal = new AbortController().signal
+  const record = { path: 'report.xlsx', absolutePath: '/rootA/report.xlsx', version: 'v1', bytes: 3 }
+  const remote = { stat: async () => ({ ok: true, value: { ...record } }) }
+  await unchanged(remote, 'session', { xlsx: record }, signal, '/rootA')
+  await assert.rejects(unchanged(remote, 'session', { xlsx: record }, signal, '/rootB'),
+    error => error.code === 'stale' && error.detail === 'report.xlsx')
+  const windows = { path: 'report.xlsx', absolutePath: 'C:/Workspace/report.xlsx', version: 'v1', bytes: 3 }
+  const winRemote = { stat: async () => ({ ok: true, value: { ...windows, absolutePath: 'c:/workspace/report.xlsx' } }) }
+  await unchanged(winRemote, 'session', { xlsx: windows }, signal, 'C:\\Workspace')
+
+  const unc = { ...windows, absolutePath: '\\\\Server\\Share\\report.xlsx' }
+  const uncRemote = { stat: async () => ({ ok: true, value: { ...unc, absolutePath: '//server/share/report.xlsx' } }) }
+  await unchanged(uncRemote, 'session', { xlsx: unc }, signal, '\\\\Server\\Share')
+})
+
+test('POSIX source paths keep literal backslashes distinct', async () => {
+  const signal = new AbortController().signal
+  const record = { path: 'subdir/report.xlsx', absolutePath: '/workspace/subdir/report.xlsx', version: 'v1', bytes: 3 }
+  const actual = { ...record, absolutePath: '/workspace/subdir\\report.xlsx' }
+  const remote = {
+    list: async () => ({ ok: true, value: { entries: [{ name: 'report.xlsx', type: 'file' }] } }),
+    stat: async () => ({ ok: true, value: actual }),
+  }
+  await assert.rejects(unchanged(remote, 's', { file: record }, signal), { code: 'stale' })
+  await assert.rejects(readSource(remote, 's', '/workspace', record.path, signal), { code: 'workspaceError' })
+
+  const literalRoot = '/workspace/team\\data'
+  actual.absolutePath = literalRoot + '/' + record.path
+  await unchanged(remote, 's', { file: { ...actual } }, signal, literalRoot)
+})
 
 const sheetName = '经营指标'
 async function sample(month) {

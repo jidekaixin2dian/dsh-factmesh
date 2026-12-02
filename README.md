@@ -4,7 +4,7 @@
 
 ## 安装
 
-验收宿主为 DSH Web `0.2.2-rc.1`，使用带 `workspaceFiles` 的 Web profile。关闭当前 Web 进程后，在 PowerShell 中安装。
+验收宿主为 DSH Web `0.2.2-rc.5` 与 `0.2.3-alpha.3`，使用带 `workspaceFiles` 的 Web profile。关闭当前 Web 进程后，在 PowerShell 中安装。
 
 ```powershell
 dsh plugin --profile web add github:jidekaixin2dian/dsh-factmesh
@@ -12,6 +12,8 @@ dsh web --host 127.0.0.1 --port 17321
 ```
 
 用终端打印的地址打开 Web。先添加工作区并打开其中一个会话，然后从左栏进入 **FactMesh · 数字核对**。在全新宿主的引导中，可选择 **添加 API Key** 后点 **稍后配置**。核对无需配置模型。
+
+要试用预览版，将安装源改为 `github:jidekaixin2dian/dsh-factmesh#alpha`。使用版本标签可固定到某个预览版本。
 
 离线安装时，从 [GitHub Release](https://github.com/jidekaixin2dian/dsh-factmesh/releases) 下载 `.tgz`，将上面的 GitHub 源替换为归档的本地路径。
 
@@ -25,7 +27,7 @@ $env:DSH_AGENTS_HOME = Join-Path $env:DSH_HOME 'agents'
 ## 核对一份月报
 
 1. 选择工作区会话和项目名，输入月报期间，例如 `2026-09`。从目录中选择 `.pptx` 和 `.xlsx`。
-2. 点 **读取工作表目录**，选好工作表后点 **开始核对**。展开 **解析范围** 可查看扫描页数、对象数、底表单元格数和未覆盖的对象。
+2. 点 **开始核对** 即可直接核对；默认使用底表中第一张可见的普通工作表，也可以先点 **读取工作表目录** 明确选工作表。展开 **解析范围** 可查看扫描页数、对象数、底表单元格数和未覆盖的对象。
 3. 在左栏点一条数字，右侧查看候选和底表证据。多个候选时选择具体单元格，也可填地址并点 **查看**。复核业务口径后点 **确认关系**，或暂时跳过。
 4. 次期沿用同一浏览器、DSH Web 地址、工作区和项目名，选择下期文件和月份。已复用条目显示首次位置和当前证据。页面标题、业务线、列标题、单位或期间无法唯一对应时，重新确认。
 

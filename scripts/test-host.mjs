@@ -4,11 +4,35 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { TextReader, TextWriter, Uint8ArrayReader, Uint8ArrayWriter, ZipReader, ZipWriter } from '@zip.js/zip.js'
 import { chromium } from 'playwright'
+
+async function renameWorksheet(file, from, to) {
+  const source = new ZipReader(new Uint8ArrayReader(await fs.readFile(file)), { useWebWorkers: false })
+  const output = new ZipWriter(new Uint8ArrayWriter(), { useWebWorkers: false })
+  try {
+    const entries = await source.getEntries()
+    assert.ok(entries.some(entry => entry.filename === 'xl/workbook.xml'))
+    for (const entry of entries) {
+      if (entry.directory) continue
+      if (entry.filename === 'xl/workbook.xml') {
+        const xml = await entry.getData(new TextWriter())
+        assert.ok(xml.includes('name="' + from + '"'))
+        await output.add(entry.filename, new TextReader(xml.replace('name="' + from + '"', 'name="' + to + '"')))
+      } else {
+        await output.add(entry.filename, new Uint8ArrayReader(await entry.getData(new Uint8ArrayWriter())))
+      }
+    }
+    return await output.close()
+  } finally {
+    await source.close()
+  }
+}
 
 const root = path.resolve(import.meta.dirname, '..')
 const output = path.resolve(process.env.FACTMESH_HOST_RESULTS ?? path.join(root, 'work/host-results'))
-const tarball = path.resolve(process.argv[2] ?? path.join(root, 'dist/jidekaixin2dian-dsh-factmesh-0.1.0.tgz'))
+const manifest = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'))
+const tarball = path.resolve(process.argv[2] ?? path.join(root, `dist/jidekaixin2dian-dsh-factmesh-${manifest.version}.tgz`))
 const installSource = process.env.FACTMESH_INSTALL_SOURCE ?? tarball
 const cli = process.env.FACTMESH_DSH_CLI || (process.platform === 'win32'
   ? path.join(process.env.APPDATA, 'npm/node_modules/@deepseek-ai/dsh/lib/bin.js')
@@ -49,7 +73,6 @@ const before = await hashes(workspace)
 const install = execFileSync(process.execPath, [cli, 'plugin', '--profile', 'web', 'add', installSource],
   { cwd: workspace, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
 await fs.writeFile(path.join(output, 'install.log'), install)
-const manifest = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'))
 const installed = path.join(home, 'profiles/web/node_modules', manifest.name)
 assert.equal(JSON.parse(await fs.readFile(path.join(installed, 'package.json'), 'utf8')).version, manifest.version)
 const clientSha256 = await sha256(path.join(installed, 'lib/client.js'))
@@ -79,9 +102,14 @@ try {
   const page = await context.newPage()
   page.setDefaultTimeout(15_000)
   page.on('pageerror', error => pageErrors.push(String(error)))
+  let septemberWorkbookReads = 0
+  page.on('request', request => {
+    if (new URL(request.url()).pathname.endsWith('/workspaceFiles/readBytes')
+        && request.postDataJSON()?.payload?.args?.path === '2026-09.xlsx') septemberWorkbookReads++
+  })
   await page.goto(url.replace(/[\r\n]/gu, ''))
   const panel = page.locator('[data-factmesh]')
-  const nav = page.getByRole('button', { name: /FactMesh/ })
+  const nav = page.getByRole('button', { name: /^FactMesh(?: · .+)?$/u })
   const add = page.getByRole('button', { name: /添加工作区|Add workspace/iu })
   await nav.waitFor()
   const welcome = page.getByRole('button', { name: /^(继续|Continue)$/u })
@@ -116,8 +144,10 @@ try {
     await panel.getByLabel(/PowerPoint (汇报|report)/iu).selectOption(month + '.pptx')
     await panel.getByLabel(/Excel (底表|workbook)/iu).selectOption(month + '.xlsx')
     await panel.getByLabel(/核对期间|Reporting month/u).fill(month)
-    if (readSheets) await panel.getByRole('button', { name: /读取工作表目录|Read worksheet list/u }).click()
-    await panel.getByLabel(/^(工作表|Worksheet)$/u).selectOption('经营指标')
+    if (readSheets) {
+      await panel.getByRole('button', { name: /读取工作表目录|Read worksheet list/u }).click()
+      await panel.getByLabel(/^(工作表|Worksheet)$/u).selectOption('经营指标')
+    }
     await panel.getByRole('button', { name: /^(开始核对|Reconcile)$/u }).click()
     await panel.locator('[data-results] .fm-row').first().waitFor()
   }
@@ -132,9 +162,17 @@ try {
     await row(metric).and(panel.locator('[data-status="' + expected + '"]')).waitFor()
   }
 
-  await run('2026-09')
+  await run('2026-09', false)
   assert.equal(await panel.locator('.fm-row').count(), 7)
   assert.equal(await panel.locator('[data-status="difference"]').count(), 0)
+  const workbookReads = septemberWorkbookReads
+  assert.ok(workbookReads > 0, 'The first reconciliation did not read the selected workbook')
+  const rerun = panel.getByRole('button', { name: /^(重读文件并核对|Read files and reconcile again)$/u })
+  await rerun.click()
+  await panel.locator('[data-results] .fm-row').first().waitFor()
+  assert.equal(await panel.locator('.fm-row').count(), 7)
+  assert.equal(septemberWorkbookReads, workbookReads, 'The second reconciliation reread the unchanged workbook')
+  assert.equal(await panel.locator('[role="alert"]').count(), 0)
   await row('收入同比').click()
   assert.equal(await candidates.inputValue(), '')
   const names = await candidates.locator('option').allTextContents()
@@ -163,6 +201,7 @@ try {
   await panel.locator('.fm-coverage summary').first().click()
   assert.equal(await panel.locator('[data-status="match"]').count(), 6)
   assert.deepEqual(await hashes(workspace), before)
+  assert.equal(await panel.locator('[data-watch-degraded]').count(), 0, 'A healthy host reported a degraded watch')
   await page.screenshot({ path: path.join(output, '01-confirmed.png') })
 
   // A page reload verifies durable mappings before the files for month two are chosen.
@@ -209,6 +248,20 @@ try {
   await panel.locator('[data-stale="true"]').waitFor()
   assert.match(await panel.getByRole('alert').innerText(), /已过期|out of date/u)
   assert.equal(await panel.locator('[data-comparison]').count(), 0)
+
+  const renamed = '新版经营指标'
+  const workbook = await renameWorksheet(path.join(root, 'samples', '2026-10.xlsx'), '经营指标', renamed)
+  await fs.writeFile(path.join(workspace, '2026-10.xlsx'), workbook)
+  await rerun.click()
+  await panel.getByRole('alert').filter({ hasText: /所选工作表已找不到|The selected worksheet changed/u }).waitFor()
+  const worksheet = panel.getByLabel(/^(工作表|Worksheet)$/u)
+  assert.equal(await worksheet.count(), 0, 'The old worksheet list is still available after the rename')
+  await panel.getByRole('button', { name: /读取工作表目录|Read worksheet list/u }).click()
+  await worksheet.selectOption(renamed)
+  await panel.getByRole('button', { name: /^(开始核对|Reconcile)$/u }).click()
+  await panel.locator('[data-results] .fm-row').first().waitFor()
+  assert.equal(await panel.locator('.fm-row').count(), 7)
+  assert.equal(await worksheet.inputValue(), renamed)
   assert.deepEqual(await hashes(path.join(root, 'samples')), before)
   assert.deepEqual(pageErrors, [])
   await fs.writeFile(path.join(output, 'receipt.json'), JSON.stringify({
@@ -217,7 +270,8 @@ try {
     september: { slides: 6, figures: 7, matches: 6, discrepancies: 0, verify: 1, omittedCharts: 1 },
     october: { slides: 7, figures: 7, plantedDiscrepancies: 2, recovered: 2, falsePositives: 0,
       reused: 6, manualRebinds: 1, formulaVerification: 1, omittedCharts: 1 },
-    replacedSourceDetected: true, officeHashesUnchangedDuringReview: true,
+    reusedWorkbookRead: true, healthyWatchReportedNoDegradation: true, replacedSourceDetected: true,
+    renamedWorksheetRequiresReselection: true, officeHashesUnchangedDuringReview: true,
   }, null, 2) + '\n')
   console.log('FactMesh verified through DSH Web ' + version)
 } catch (error) {

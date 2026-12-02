@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
+import { archiveVersion } from './archive-route.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 const market = process.env.FACTMESH_MARKET_SOURCE
@@ -56,7 +57,7 @@ function manifest(version) {
 const server = http.createServer((request, response) => {
   const route = decodeURIComponent(new URL(request.url, base).pathname)
   registryLog.push(route)
-  const archive = /^\/tarballs\/([\d.]+)\.tgz$/u.exec(route)?.[1]
+  const archive = archiveVersion(route)
   if (archive && artifacts.has(archive)) {
     response.setHeader('content-type', 'application/octet-stream')
     response.end(artifacts.get(archive))

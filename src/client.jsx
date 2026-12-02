@@ -33,7 +33,10 @@ function Panel({ t, useSessions, fileRemote }) {
   const byDirectory = new Map()
   for (const id of sessions.ids) {
     const item = sessions.byId[id]
-    if (item?.cwd && !item.origin && !byDirectory.has(item.cwd)) byDirectory.set(item.cwd, item)
+    if (!item || item.origin) continue
+    const cwd = [sessions.projectionsBySession?.[id]?.values?.workingDirectory,
+      item.projectionValues?.workingDirectory, item.cwd].find(value => typeof value === 'string' && value)
+    if (cwd && !byDirectory.has(cwd)) byDirectory.set(cwd, { id: item.id, cwd, projectRoot: item.cwd || cwd })
   }
   const options = [...byDirectory.values()]
   const selected = options.find(item => item.id === session) ?? (options.length === 1 ? options[0] : null)
@@ -50,7 +53,7 @@ function Panel({ t, useSessions, fileRemote }) {
           {options.map(item => <option key={item.id} value={item.id}>{item.cwd}</option>)}
         </select>
       </label>
-      {selected ? <Project key={selected.id} t={t} session={selected} remote={fileRemote} />
+      {selected ? <Project key={JSON.stringify([selected.id, selected.cwd])} t={t} session={selected} remote={fileRemote} />
         : <p className="fm-note">{t('noWorkspace')}</p>}
     </>}
   </section>
@@ -84,13 +87,15 @@ function Project({ t, session, remote }) {
   const [links, setLinks] = useState([])
   const [stale, setStale] = useState(null)
   const [error, setError] = useState(null)
+  const [degraded, setDegraded] = useState(null)
   const [busy, setBusy] = useState(false)
   const operation = useRef(null)
   const invalidated = useRef(false)
+  const workbookCache = useRef(null)
   const store = useMemo(() => createProjectStore({
     getItem: (...args) => localStorage.getItem(...args),
     setItem: (...args) => localStorage.setItem(...args),
-  }, [session.cwd, project.trim()]), [session.cwd, project])
+  }, [session.projectRoot, project.trim()]), [session.projectRoot, project])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -113,12 +118,15 @@ function Project({ t, session, remote }) {
         setStale(problem(code, path))
       }
     }
-    void watchSources(remote, session.id, run.files, controller.signal, mark)
+    const notice = (path, code) => {
+      if (!controller.signal.aborted) setDegraded(problem('watchDegraded', code ? path + ' · ' + code : path))
+    }
+    void watchSources(remote, session.id, run.files, controller.signal, mark, session.cwd, notice)
     let checking = false
     async function verify() {
       if (checking || controller.signal.aborted) return
       checking = true
-      try { await unchanged(remote, session.id, run.files, controller.signal) }
+      try { await unchanged(remote, session.id, run.files, controller.signal, session.cwd) }
       catch (reason) { mark(reason.detail, versionProblem(reason)) }
       finally { checking = false }
     }
@@ -162,11 +170,13 @@ function Project({ t, session, remote }) {
     invalidated.current = true
     setBusy(false)
     if (full) {
+      workbookCache.current = null
       setStage(null)
       setSheet('')
     }
     setRun(null)
     setStale(null)
+    setDegraded(null)
     setError(null)
   }
 
@@ -178,6 +188,7 @@ function Project({ t, session, remote }) {
       const supported = catalog.sheets.filter(candidate => candidate.supported)
       if (!supported.length) throw problem('noSheet')
       if (!signal.aborted) {
+        workbookCache.current = { ...book, catalog }
         setStage(catalog)
         setSheet(supported.find(candidate => !candidate.hidden)?.name ?? supported[0].name)
       }
@@ -187,18 +198,47 @@ function Project({ t, session, remote }) {
   function reconcile() {
     invalidate(false)
     start(async signal => {
+      const cached = workbookCache.current
       const [deck, book] = await Promise.all([
         readSource(remote, session.id, session.cwd, pptx, signal),
-        readSource(remote, session.id, session.cwd, xlsx, signal),
+        (async () => {
+          if (cached?.file.path === xlsx) {
+            try {
+              await unchanged(remote, session.id, { xlsx: cached.file }, signal, session.cwd)
+              return cached
+            } catch (reason) {
+              if (reason.code !== 'stale') throw reason
+            }
+          }
+          return readSource(remote, session.id, session.cwd, xlsx, signal)
+        })(),
       ])
+      signal.throwIfAborted()
       const files = { pptx: deck.file, xlsx: book.file }
-      const slides = await openSlides(deck.data, period)
-      const table = await openWorkbook(book.data, sheet)
-      await unchanged(remote, session.id, files, signal)
+      const catalog = book.catalog ?? await openWorkbook(book.data)
+      signal.throwIfAborted()
+      const supported = catalog.sheets.filter(item => item.supported)
+      const selectedSheet = sheet
+        ? supported.find(item => item.name === sheet)
+        : supported.find(item => !item.hidden) ?? supported[0]
+      if (!selectedSheet) {
+        if (sheet) {
+          workbookCache.current = null
+          setStage(null)
+          setSheet('')
+          throw problem('worksheetChanged', sheet)
+        }
+        throw problem('noSheet')
+      }
+      const [slides, table] = await Promise.all([openSlides(deck.data, period), openWorkbook(book.data, selectedSheet.name)])
+      await unchanged(remote, session.id, files, signal, session.cwd)
       if (signal.aborted) return
       let saved
       try { saved = store.read() } catch { throw problem('storageError') }
       invalidated.current = false
+      workbookCache.current = { ...book, catalog }
+      setStage(catalog)
+      setSheet(selectedSheet.name)
       setLinks(saved)
       setRun({ files, period, sheet: table.sheet, slides })
     })
@@ -206,7 +246,7 @@ function Project({ t, session, remote }) {
 
   function confirm(slide, cell, replaceId) {
     start(async signal => {
-      try { await unchanged(remote, session.id, run.files, signal) } catch (reason) {
+      try { await unchanged(remote, session.id, run.files, signal, session.cwd) } catch (reason) {
         if (!signal.aborted) {
           invalidated.current = true
           setStale(problem(versionProblem(reason), reason.detail))
@@ -257,22 +297,21 @@ function Project({ t, session, remote }) {
           onChange={value => { invalidate(); setXlsx(value) }} />
       </div>
       <div className="fm-actions">
-        <Button variant={stage ? 'outline' : 'primary'} disabled={!valid || busy} onClick={readCatalog}>{t('sheets')}</Button>
-        {stage && <>
-          <label className="fm-field">{t('sheet')}
+        <Button variant="outline" disabled={!xlsx || busy} onClick={readCatalog}>{t('sheets')}</Button>
+        {stage && <label className="fm-field">{t('sheet')}
             <select aria-label={t('sheet')} value={sheet} onChange={event => { invalidate(false); setSheet(event.target.value) }}>
               {stage.sheets.filter(item => item.supported).map(item => <option key={item.name} value={item.name}>
                 {item.name}{item.hidden ? ' (' + t('hidden') + ')' : ''}
               </option>)}
             </select>
-          </label>
-          <Button variant="primary" disabled={!valid || !sheet || busy} onClick={reconcile}>{t(run ? 'rerun' : 'run')}</Button>
-        </>}
+          </label>}
+        <Button variant="primary" disabled={!valid || busy} onClick={reconcile}>{t(run ? 'rerun' : 'run')}</Button>
         {busy && <span role="status" className="fm-note">{t('busy')}</span>}
       </div>
     </div>
     {error && <p className="fm-alert" role="alert">{message(error, t)}</p>}
     {stale && <p className="fm-alert" role="alert">{message(stale, t)}</p>}
+    {degraded && !stale && <p className="fm-alert" role="status" data-watch-degraded>{message(degraded, t)}</p>}
     {run ? <Results key={JSON.stringify([run.files, run.period, run.sheet.name])}
       run={run} links={links} t={t} disabled={Boolean(busy || stale)} stale={Boolean(stale)} onConfirm={confirm} />
       : !stage && <p className="fm-note">{t('selectFiles')}</p>}
